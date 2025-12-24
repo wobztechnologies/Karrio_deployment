@@ -1,0 +1,281 @@
+version: '3.8'
+
+networks:
+  network_karrio:
+    name: network_karrio
+    driver: bridge
+  shared_decq_network:
+    name: shared_decq_network
+    external: true
+
+services:
+  api:
+    container_name: karrio.api
+    image: karrio/server:${KARRIO_TAG:-latest}
+    restart: unless-stopped
+    networks:
+      - network_karrio
+      - shared_decq_network
+    ports:
+      - "${KARRIO_HTTP_PORT:-5002}:${KARRIO_HTTP_PORT:-5002}"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DEBUG_MODE: "${DEBUG_MODE:-False}"
+      DETACHED_WORKER: "True"
+      SECRET_KEY: ${SECRET_KEY}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      DATABASE_HOST: ${DATABASE_HOST:-db}
+      DATABASE_PORT: 5432
+      DATABASE_NAME: ${DATABASE_NAME}
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      DATABASE_USERNAME: ${DATABASE_USERNAME}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+      KARRIO_HTTP_PORT: ${KARRIO_HTTP_PORT:-5002}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${KARRIO_HTTP_PORT:-5002}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - "com.karrio.service=api"
+      - "com.karrio.version=${KARRIO_TAG:-latest}"
+
+  worker:
+    container_name: karrio.worker
+    image: karrio/server:${KARRIO_TAG:-latest}
+    restart: unless-stopped
+    networks:
+      - network_karrio
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      DEBUG_MODE: "${DEBUG_MODE:-False}"
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      DATABASE_HOST: ${DATABASE_HOST:-db}
+      DATABASE_PORT: ${DATABASE_PORT:-5432}
+      DATABASE_NAME: ${DATABASE_NAME}
+      DATABASE_ENGINE: ${DATABASE_ENGINE:-postgresql}
+      DATABASE_USERNAME: ${DATABASE_USERNAME}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+    command: "/bin/bash ./worker"
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - "com.karrio.service=worker"
+      - "com.karrio.version=${KARRIO_TAG:-latest}"
+
+  dashboard:
+    container_name: karrio.dashboard
+    image: karrio/dashboard:${KARRIO_TAG:-latest}
+    restart: unless-stopped
+    networks:
+      - network_karrio
+    ports:
+      - "${DASHBOARD_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      KARRIO_URL: http://api:${KARRIO_HTTP_PORT:-5002}
+      NEXTAUTH_SECRET: ${JWT_SECRET}
+      NEXT_PUBLIC_DASHBOARD_URL: ${DASHBOARD_URL}
+      NEXT_PUBLIC_KARRIO_PUBLIC_URL: ${KARRIO_PUBLIC_URL}
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - "com.karrio.service=dashboard"
+      - "com.karrio.version=${KARRIO_TAG:-latest}"
+
+  maildev:
+    container_name: karrio.mail
+    image: maildev/maildev:latest
+    networks:
+      - network_karrio
+    restart: on-failure
+    ports:
+      - "1080:1080"
+      - "1025:1025"
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+    labels:
+      - "com.karrio.service=maildev"
+    profiles:
+      - dev
+      # Remove 'dev' from profiles if you want maildev in production
+
+  # Database service - Comment out if using external database
+  db:
+    container_name: karrio.db
+    image: postgres:15-alpine
+    restart: unless-stopped
+    networks:
+      - network_karrio
+    ports:
+      - "${DATABASE_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: ${DATABASE_NAME}
+      POSTGRES_USER: ${DATABASE_USERNAME}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/karrio
+      POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USERNAME} -d ${DATABASE_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      - "com.karrio.service=database"
+    command:
+      - "postgres"
+      - "-c"
+      - "max_connections=200"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=1GB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
+      - "-c"
+      - "wal_buffers=16MB"
+      - "-c"
+      - "default_statistics_target=100"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "effective_io_concurrency=200"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "min_wal_size=1GB"
+      - "-c"
+      - "max_wal_size=4GB"
+
+  # Redis service - Comment out if using external Redis
+  redis:
+    container_name: karrio.redis
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - network_karrio
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command: >
+      sh -c "redis-server
+      ${REDIS_PASSWORD:+--requirepass $REDIS_PASSWORD}
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+    labels:
+      - "com.karrio.service=redis"
+
+volumes:
+  postgres-data:
+    driver: local
+    name: karrio-postgres-data
+  redis-data:
+    driver: local
+    name: karrio-redis-data
+
